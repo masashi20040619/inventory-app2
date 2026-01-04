@@ -1,0 +1,351 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Prize, PrizeCategory } from "./types";
+
+import PrizeCard from "./components/PrizeCard";
+import PrizeList from "./components/PrizeList";
+import PrizeFormModal from "./components/PrizeFormModal";
+
+import PlusIcon from "./components/icons/PlusIcon";
+import SearchIcon from "./components/icons/SearchIcon";
+import Squares2x2Icon from "./components/icons/Squares2x2Icon";
+import QueueListIcon from "./components/icons/QueueListIcon";
+import CheckCircleIcon from "./components/icons/CheckCircleIcon";
+import ArrowPathIcon from "./components/icons/ArrowPathIcon";
+
+const STORAGE_KEY = "crane-game-prizes";
+
+// 表示したいカテゴリ（必要なら増やしてOK）
+const prizeCategories: PrizeCategory[] = ["マスコット", "ぬいぐるみ", "フィギュア", "その他"];
+
+type DisplayMode = "card" | "list";
+type SortOrder = "date-desc" | "name-asc" | "name-desc";
+type SaveStatus = "idle" | "saving" | "saved";
+
+const migratePrizes = (raw: any[]): Prize[] => {
+  // 旧データ互換（category/quantityが無いデータを救う）
+  return (raw || [])
+    .filter(Boolean)
+    .map((p: any) => ({
+      id: String(p.id ?? crypto.randomUUID()),
+      name: String(p.name ?? ""),
+      // acquisitionDate が無いとソートで壊れるので今日に寄せる
+      acquisitionDate: String(
+        p.acquisitionDate ??
+          p.date ??
+          new Date().toISOString().slice(0, 10)
+      ),
+      imageUrl: p.imageUrl ? String(p.imageUrl) : "",
+      category: (p.category as PrizeCategory) || "その他",
+      quantity: typeof p.quantity === "number" ? p.quantity : 1,
+      notes: p.notes ? String(p.notes) : "",
+    }))
+    .filter((p) => p.name.trim().length > 0);
+};
+
+const App: React.FC = () => {
+  const [prizes, setPrizes] = useState<Prize[]>([]);
+  const [hydrated, setHydrated] = useState(false);
+
+  const [isModalOpen, setIsModalOpen] = useState(false);
+  const [prizeToEdit, setPrizeToEdit] = useState<Prize | null>(null);
+
+  const [searchTerm, setSearchTerm] = useState("");
+  const [selectedCategory, setSelectedCategory] = useState<PrizeCategory | "すべて">("すべて");
+  const [sortOrder, setSortOrder] = useState<SortOrder>("date-desc");
+  const [displayMode, setDisplayMode] = useState<DisplayMode>("card");
+
+  const [saveStatus, setSaveStatus] = useState<SaveStatus>("idle");
+  const saveTimeoutRef = useRef<number | null>(null);
+
+  // --- 初回ロード ---
+  useEffect(() => {
+    try {
+      const stored = localStorage.getItem(STORAGE_KEY);
+      if (stored) {
+        const parsed = JSON.parse(stored);
+        if (Array.isArray(parsed)) {
+          setPrizes(migratePrizes(parsed));
+        }
+      }
+    } catch (e) {
+      console.error("Failed to load prizes from localStorage:", e);
+    } finally {
+      setHydrated(true);
+    }
+  }, []);
+
+  // --- 保存（重要：空配列でも保存する） ---
+  useEffect(() => {
+    if (!hydrated) return;
+
+    setSaveStatus("saving");
+
+    if (saveTimeoutRef.current) window.clearTimeout(saveTimeoutRef.current);
+
+    // 連打保存を避ける（軽量化）
+    saveTimeoutRef.current = window.setTimeout(() => {
+      try {
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(prizes));
+        setSaveStatus("saved");
+
+        // saved表示を少し出してからidleへ
+        saveTimeoutRef.current = window.setTimeout(() => {
+          setSaveStatus("idle");
+        }, 2000);
+      } catch (e) {
+        console.error("Failed to save prizes to localStorage:", e);
+        setSaveStatus("idle");
+      }
+    }, 300);
+
+    return () => {
+      if (saveTimeoutRef.current) window.clearTimeout(saveTimeoutRef.current);
+    };
+  }, [prizes, hydrated]);
+
+  // --- Modal ---
+  const handleOpenAddModal = useCallback(() => {
+    setPrizeToEdit(null);
+    setIsModalOpen(true);
+  }, []);
+
+  const handleOpenEditModal = useCallback((prize: Prize) => {
+    setPrizeToEdit(prize);
+    setIsModalOpen(true);
+  }, []);
+
+  const handleCloseModal = useCallback(() => {
+    setIsModalOpen(false);
+    setPrizeToEdit(null);
+  }, []);
+
+  // --- CRUD ---
+  const handleSavePrize = useCallback(
+    (input: Prize) => {
+      setPrizes((prev) => {
+        const exists = prev.some((p) => p.id === input.id);
+
+        // もしモーダル側が空文字を返しても壊れないように最低限ガード
+        const safe: Prize = {
+          ...input,
+          name: (input.name ?? "").trim(),
+          category: (input.category as PrizeCategory) || "その他",
+          quantity: typeof input.quantity === "number" ? input.quantity : 1,
+          acquisitionDate:
+            input.acquisitionDate ?? new Date().toISOString().slice(0, 10),
+          imageUrl: input.imageUrl ?? "",
+          notes: input.notes ?? "",
+        };
+
+        if (!safe.name) return prev;
+
+        if (exists) {
+          return prev.map((p) => (p.id === safe.id ? safe : p));
+        }
+        return [safe, ...prev];
+      });
+
+      handleCloseModal();
+    },
+    [handleCloseModal]
+  );
+
+  const handleDeletePrize = useCallback(
+    (prizeId: string) => {
+      setPrizes((prev) => prev.filter((p) => p.id !== prizeId));
+      // 編集中の対象を消したらモーダル閉じる
+      if (prizeToEdit?.id === prizeId) handleCloseModal();
+    },
+    [handleCloseModal, prizeToEdit]
+  );
+
+  const handleQuantityChange = useCallback((prizeId: string, newQuantity: number) => {
+    setPrizes((prev) =>
+      prev.map((p) => (p.id === prizeId ? { ...p, quantity: newQuantity } : p))
+    );
+  }, []);
+
+  // --- Filter / Sort ---
+  const filteredAndSortedPrizes = useMemo(() => {
+    const term = searchTerm.trim().toLowerCase();
+
+    const filtered = prizes.filter((p) => {
+      const nameMatch = p.name.toLowerCase().includes(term);
+      const categoryMatch = selectedCategory === "すべて" || p.category === selectedCategory;
+      return nameMatch && categoryMatch;
+    });
+
+    switch (sortOrder) {
+      case "name-asc":
+        return [...filtered].sort((a, b) => a.name.localeCompare(b.name, "ja"));
+      case "name-desc":
+        return [...filtered].sort((a, b) => b.name.localeCompare(a.name, "ja"));
+      case "date-desc":
+      default:
+        return [...filtered].sort(
+          (a, b) => new Date(b.acquisitionDate).getTime() - new Date(a.acquisitionDate).getTime()
+        );
+    }
+  }, [prizes, searchTerm, selectedCategory, sortOrder]);
+
+  const saveIndicator = useMemo(() => {
+    if (!hydrated) return null;
+
+    if (saveStatus === "saving") {
+      return (
+        <div className="flex items-center gap-1 text-xs text-slate-500 dark:text-slate-400">
+          <ArrowPathIcon className="w-4 h-4 animate-spin" />
+          <span>保存中…</span>
+        </div>
+      );
+    }
+    if (saveStatus === "saved") {
+      return (
+        <div className="flex items-center gap-1 text-xs text-emerald-600 dark:text-emerald-400">
+          <CheckCircleIcon className="w-4 h-4" />
+          <span>保存しました</span>
+        </div>
+      );
+    }
+    return null;
+  }, [saveStatus, hydrated]);
+
+  return (
+    <div className="min-h-screen bg-slate-100 dark:bg-slate-900 text-slate-900 dark:text-slate-100">
+      <header className="sticky top-0 z-10 bg-white/90 dark:bg-slate-800/90 backdrop-blur border-b border-slate-200 dark:border-slate-700">
+        <div className="max-w-6xl mx-auto px-4 py-3">
+          <div className="flex items-center justify-between gap-3">
+            <div className="flex items-baseline gap-2">
+              <h1 className="text-lg font-bold">在庫管理</h1>
+              <span className="text-xs text-slate-500 dark:text-slate-400">
+                {filteredAndSortedPrizes.length} 件
+              </span>
+            </div>
+            {saveIndicator}
+          </div>
+
+          <div className="mt-3 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+            <div className="flex flex-1 items-center gap-2">
+              <div className="flex flex-1 items-center gap-2 bg-slate-100 dark:bg-slate-700 border border-slate-200 dark:border-slate-600 rounded-lg px-3 py-2">
+                <SearchIcon className="w-4 h-4 text-slate-500 dark:text-slate-300" />
+                <input
+                  value={searchTerm}
+                  onChange={(e) => setSearchTerm(e.target.value)}
+                  placeholder="検索（景品名）"
+                  className="w-full bg-transparent outline-none text-sm"
+                  aria-label="検索"
+                />
+              </div>
+
+              <select
+                value={selectedCategory}
+                onChange={(e) => setSelectedCategory(e.target.value as PrizeCategory | "すべて")}
+                className="px-3 py-2 bg-white dark:bg-slate-700 border border-slate-200 dark:border-slate-600 rounded-lg text-sm"
+                aria-label="カテゴリで絞り込み"
+              >
+                <option value="すべて">すべて</option>
+                {prizeCategories.map((cat) => (
+                  <option key={cat} value={cat}>
+                    {cat}
+                  </option>
+                ))}
+              </select>
+
+              <select
+                value={sortOrder}
+                onChange={(e) => setSortOrder(e.target.value as SortOrder)}
+                className="px-3 py-2 bg-white dark:bg-slate-700 border border-slate-200 dark:border-slate-600 rounded-lg text-sm"
+                aria-label="並び替え"
+              >
+                <option value="date-desc">新しい順</option>
+                <option value="name-asc">名前 A-Z</option>
+                <option value="name-desc">名前 Z-A</option>
+              </select>
+
+              <div className="flex items-center bg-slate-100 dark:bg-slate-700 border border-slate-200 dark:border-slate-600 rounded-lg p-1">
+                <button
+                  onClick={() => setDisplayMode("card")}
+                  className={`p-1.5 rounded-md transition ${
+                    displayMode === "card"
+                      ? "bg-white dark:bg-slate-800 shadow text-indigo-600 dark:text-indigo-400"
+                      : "text-slate-500 dark:text-slate-300"
+                  }`}
+                  aria-label="カード表示"
+                  type="button"
+                >
+                  <Squares2x2Icon className="w-4 h-4" />
+                </button>
+                <button
+                  onClick={() => setDisplayMode("list")}
+                  className={`p-1.5 rounded-md transition ${
+                    displayMode === "list"
+                      ? "bg-white dark:bg-slate-800 shadow text-indigo-600 dark:text-indigo-400"
+                      : "text-slate-500 dark:text-slate-300"
+                  }`}
+                  aria-label="リスト表示"
+                  type="button"
+                >
+                  <QueueListIcon className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </header>
+
+      <main className="max-w-6xl mx-auto px-4 py-6">
+        {filteredAndSortedPrizes.length === 0 ? (
+          <div className="text-center py-16 text-slate-500 dark:text-slate-400">
+            <p className="text-sm">該当する景品がありません。</p>
+            <button
+              onClick={handleOpenAddModal}
+              className="mt-4 inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-sm"
+              type="button"
+            >
+              <PlusIcon className="w-5 h-5" />
+              追加する
+            </button>
+          </div>
+        ) : displayMode === "card" ? (
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+            {filteredAndSortedPrizes.map((prize) => (
+              <PrizeCard
+                key={prize.id}
+                prize={prize}
+                onEdit={() => handleOpenEditModal(prize)}
+                onDelete={() => handleDeletePrize(prize.id)}
+                onQuantityChange={(q: number) => handleQuantityChange(prize.id, q)}
+              />
+            ))}
+          </div>
+        ) : (
+          <PrizeList
+            prizes={filteredAndSortedPrizes}
+            onEdit={handleOpenEditModal}
+            onDelete={handleDeletePrize}
+            onQuantityChange={handleQuantityChange}
+          />
+        )}
+      </main>
+
+      {/* 追加ボタン（右下固定） */}
+      <button
+        onClick={handleOpenAddModal}
+        className="fixed bottom-5 right-5 p-4 rounded-full bg-indigo-600 hover:bg-indigo-700 text-white shadow-lg"
+        aria-label="景品を追加"
+        type="button"
+      >
+        <PlusIcon className="h-7 w-7" />
+      </button>
+
+      <PrizeFormModal
+        isOpen={isModalOpen}
+        onClose={handleCloseModal}
+        onSave={handleSavePrize}
+        prizeToEdit={prizeToEdit}
+      />
+    </div>
+  );
+};
+
+export default App;
